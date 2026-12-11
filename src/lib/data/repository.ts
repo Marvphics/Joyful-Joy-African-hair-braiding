@@ -82,6 +82,49 @@ function report(label: string, error: unknown) {
 
 /* ---------------------------------- reads --------------------------------- */
 
+/**
+ * Public pages must render even when Supabase is paused, rate limited or the
+ * network drops. The client throws on transport failures (it only returns an
+ * `error` for API-level failures), so every read funnels through here and
+ * degrades to curated fallback content with a single warning in the logs.
+ */
+async function readRows<Row>(
+  label: string,
+  query: PromiseLike<{ data: unknown; error: unknown }>,
+  options: { emptyIsFallback?: boolean } = {},
+): Promise<Row[] | null> {
+  try {
+    const { data, error } = await query;
+    if (error || data == null) {
+      report(label, error);
+      return null;
+    }
+    const rows = data as Row[];
+    if (options.emptyIsFallback && rows.length === 0) return null;
+    return rows;
+  } catch (error) {
+    report(label, error);
+    return null;
+  }
+}
+
+async function readOne<Row>(
+  label: string,
+  query: PromiseLike<{ data: unknown; error: unknown }>,
+): Promise<Row | null> {
+  try {
+    const { data, error } = await query;
+    if (error || data == null) {
+      report(label, error);
+      return null;
+    }
+    return data as Row;
+  } catch (error) {
+    report(label, error);
+    return null;
+  }
+}
+
 export async function getServices(
   options: { includeInactive?: boolean } = {},
 ): Promise<ServiceRecord[]> {
@@ -99,12 +142,9 @@ export async function getServices(
     .order("display_order", { ascending: true });
   if (!includeInactive) query = query.eq("is_active", true);
 
-  const { data, error } = await query;
-  if (error || !data) {
-    report("getServices", error);
-    return includeInactive ? [] : demoListServices(false);
-  }
-  return (data as ServiceRow[]).map(mapServiceRow);
+  const rows = await readRows<ServiceRow>("getServices", query);
+  if (!rows) return includeInactive ? [] : demoListServices(false);
+  return rows.map(mapServiceRow);
 }
 
 export async function getService(id: string): Promise<ServiceRecord | null> {
@@ -113,17 +153,11 @@ export async function getService(id: string): Promise<ServiceRecord | null> {
   const client = createSupabasePublicClient();
   if (!client) return demoGetService(id);
 
-  const { data, error } = await client
-    .from("services")
-    .select("*")
-    .eq("id", id)
-    .maybeSingle();
-
-  if (error) {
-    report("getService", error);
-    return null;
-  }
-  return data ? mapServiceRow(data as ServiceRow) : null;
+  const row = await readOne<ServiceRow>(
+    "getService",
+    client.from("services").select("*").eq("id", id).maybeSingle(),
+  );
+  return row ? mapServiceRow(row) : null;
 }
 
 export async function getGalleryImages(): Promise<GalleryImage[]> {
@@ -132,16 +166,15 @@ export async function getGalleryImages(): Promise<GalleryImage[]> {
   const client = createSupabasePublicClient();
   if (!client) return demoListGallery();
 
-  const { data, error } = await client
-    .from("gallery_images")
-    .select("*")
-    .order("display_order", { ascending: true });
-
-  if (error || !data) {
-    report("getGalleryImages", error);
-    return demoListGallery();
-  }
-  return (data as GalleryRow[]).map(mapGalleryRow);
+  const rows = await readRows<GalleryRow>(
+    "getGalleryImages",
+    client
+      .from("gallery_images")
+      .select("*")
+      .order("display_order", { ascending: true }),
+  );
+  if (!rows) return demoListGallery();
+  return rows.map(mapGalleryRow);
 }
 
 export async function getTestimonials(
@@ -161,12 +194,9 @@ export async function getTestimonials(
     .order("display_order", { ascending: true });
   if (!includeUnpublished) query = query.eq("is_published", true);
 
-  const { data, error } = await query;
-  if (error || !data) {
-    report("getTestimonials", error);
-    return [];
-  }
-  return (data as TestimonialRow[]).map(mapTestimonialRow);
+  const rows = await readRows<TestimonialRow>("getTestimonials", query);
+  if (!rows) return [];
+  return rows.map(mapTestimonialRow);
 }
 
 export async function getBusinessHours(): Promise<BusinessHour[]> {
@@ -175,16 +205,16 @@ export async function getBusinessHours(): Promise<BusinessHour[]> {
   const client = createSupabasePublicClient();
   if (!client) return demoGetHours();
 
-  const { data, error } = await client
-    .from("business_hours")
-    .select("day_of_week, opening_time, closing_time, is_closed")
-    .order("day_of_week", { ascending: true });
-
-  if (error || !data || data.length === 0) {
-    report("getBusinessHours", error);
-    return fallbackHours.map((hour) => ({ ...hour }));
-  }
-  return (data as BusinessHourRow[]).map(mapBusinessHourRow);
+  const rows = await readRows<BusinessHourRow>(
+    "getBusinessHours",
+    client
+      .from("business_hours")
+      .select("day_of_week, opening_time, closing_time, is_closed")
+      .order("day_of_week", { ascending: true }),
+    { emptyIsFallback: true },
+  );
+  if (!rows) return fallbackHours.map((hour) => ({ ...hour }));
+  return rows.map(mapBusinessHourRow);
 }
 
 export async function getSettings(): Promise<SalonSettings> {
@@ -193,17 +223,11 @@ export async function getSettings(): Promise<SalonSettings> {
   const client = createSupabasePublicClient();
   if (!client) return demoGetSettings();
 
-  const { data, error } = await client
-    .from("website_settings")
-    .select("*")
-    .limit(1)
-    .maybeSingle();
-
-  if (error || !data) {
-    report("getSettings", error);
-    return { ...salonSettings };
-  }
-  return mapSettingsRow(data as SettingsRow, salonSettings);
+  const row = await readOne<SettingsRow>(
+    "getSettings",
+    client.from("website_settings").select("*").limit(1).maybeSingle(),
+  );
+  return row ? mapSettingsRow(row, salonSettings) : { ...salonSettings };
 }
 
 export async function getBlockedTimes(): Promise<BlockedTime[]> {
@@ -212,20 +236,25 @@ export async function getBlockedTimes(): Promise<BlockedTime[]> {
   const client = await createSupabaseServerClient();
   if (!client) return demoGetBlockedTimes();
 
-  const { data, error } = await client
-    .from("blocked_times")
-    .select("*")
-    .order("start_at", { ascending: true });
+  const rows = await readRows<{
+    id: string;
+    start_at: string;
+    end_at: string;
+    reason: string | null;
+  }>(
+    "getBlockedTimes",
+    client
+      .from("blocked_times")
+      .select("*")
+      .order("start_at", { ascending: true }),
+  );
+  if (!rows) return [];
 
-  if (error || !data) {
-    report("getBlockedTimes", error);
-    return [];
-  }
-  return data.map((row) => ({
-    id: row.id as string,
-    startAt: row.start_at as string,
-    endAt: row.end_at as string,
-    reason: (row.reason as string | null) ?? "",
+  return rows.map((row) => ({
+    id: row.id,
+    startAt: row.start_at,
+    endAt: row.end_at,
+    reason: row.reason ?? "",
   }));
 }
 
@@ -235,16 +264,12 @@ export async function getAppointments(): Promise<AppointmentRecord[]> {
   const client = await createSupabaseServerClient();
   if (!client) return demoListAppointments();
 
-  const { data, error } = await client
-    .from("appointments")
-    .select("*")
-    .order("start_at", { ascending: true });
-
-  if (error || !data) {
-    report("getAppointments", error);
-    return [];
-  }
-  return (data as AppointmentRow[]).map(mapAppointmentRow);
+  const rows = await readRows<AppointmentRow>(
+    "getAppointments",
+    client.from("appointments").select("*").order("start_at", { ascending: true }),
+  );
+  if (!rows) return [];
+  return rows.map(mapAppointmentRow);
 }
 
 export async function getAppointment(
@@ -255,17 +280,11 @@ export async function getAppointment(
   const client = await createSupabaseServerClient();
   if (!client) return demoGetAppointment(id);
 
-  const { data, error } = await client
-    .from("appointments")
-    .select("*")
-    .eq("id", id)
-    .maybeSingle();
-
-  if (error || !data) {
-    report("getAppointment", error);
-    return null;
-  }
-  return mapAppointmentRow(data as AppointmentRow);
+  const row = await readOne<AppointmentRow>(
+    "getAppointment",
+    client.from("appointments").select("*").eq("id", id).maybeSingle(),
+  );
+  return row ? mapAppointmentRow(row) : null;
 }
 
 /* --------------------------------- writes --------------------------------- */
@@ -477,17 +496,14 @@ export async function getBusyAppointments(): Promise<
   const client = createSupabasePublicClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from("busy_appointments")
-    .select("start_at, end_at");
-
-  if (error || !data) {
-    report("getBusyAppointments", error);
-    return [];
-  }
-  return data.map((row) => ({
-    startAt: row.start_at as string,
-    endAt: row.end_at as string,
+  const rows = await readRows<{ start_at: string; end_at: string }>(
+    "getBusyAppointments",
+    client.from("busy_appointments").select("start_at, end_at"),
+  );
+  if (!rows) return [];
+  return rows.map((row) => ({
+    startAt: row.start_at,
+    endAt: row.end_at,
   }));
 }
 
@@ -501,18 +517,15 @@ export async function getPublicBlockedTimes(): Promise<BlockedTime[]> {
   const client = createSupabasePublicClient();
   if (!client) return [];
 
-  const { data, error } = await client
-    .from("blocked_intervals")
-    .select("id, start_at, end_at");
-
-  if (error || !data) {
-    report("getPublicBlockedTimes", error);
-    return [];
-  }
-  return data.map((row) => ({
-    id: row.id as string,
-    startAt: row.start_at as string,
-    endAt: row.end_at as string,
+  const rows = await readRows<{ id: string; start_at: string; end_at: string }>(
+    "getPublicBlockedTimes",
+    client.from("blocked_intervals").select("id, start_at, end_at"),
+  );
+  if (!rows) return [];
+  return rows.map((row) => ({
+    id: row.id,
+    startAt: row.start_at,
+    endAt: row.end_at,
     reason: "",
   }));
 }
